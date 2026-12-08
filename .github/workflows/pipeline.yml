@@ -1,0 +1,168 @@
+name: pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      fail:
+        description: Make the integration job fail
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check formatting
+        run: tools/emit.sh fmt 12 1
+      - name: Lint
+        run: |
+          tools/emit.sh lint 16 1
+          echo "::notice file=tools/emit.sh,line=2::style check passed"
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck
+        run: tools/emit.sh types 22 1
+
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run shard ${{ matrix.shard }}
+        run: |
+          echo "::group::collect"
+          tools/emit.sh "collect-${{ matrix.shard }}" 8 0.5
+          echo "::endgroup::"
+          tools/emit.sh "test-${{ matrix.shard }}" $((20 + 8 * ${{ matrix.shard }})) 1
+
+  build:
+    needs: [lint, typecheck, unit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          echo "::group::toolchain"
+          tools/emit.sh toolchain 10 0.3
+          echo "::endgroup::"
+          echo "::group::options"
+          tools/emit.sh option 10 0.3
+          echo "::endgroup::"
+      - name: Compile
+        run: |
+          tools/emit.sh compile 30 1
+          echo "::warning file=tools/emit.sh,line=9::unused variable in the build"
+          tools/emit.sh compile-late 10 1
+      - name: Link
+        run: |
+          tools/emit.sh link 8 1
+          mkdir -p out
+          date -u > out/build.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: out/
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [linux-x86_64, linux-aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+          path: out/
+      - name: Package ${{ matrix.target }}
+        run: tools/emit.sh "pack-${{ matrix.target }}" 30 1
+
+  docs:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render docs
+        run: tools/emit.sh docs 18 1
+
+  checks:
+    needs: build
+    uses: ./.github/workflows/checks.yml
+
+  nightly:
+    needs: build
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "runs on a schedule only"
+
+  integration:
+    needs: [package, checks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start services
+        run: tools/emit.sh service 10 1
+      - name: Run integration tests
+        run: |
+          tools/emit.sh integration 24 1
+          if [ "${{ inputs.fail }}" = "true" ]; then
+            echo "::error file=tools/emit.sh,line=11::request to the service timed out"
+            exit 1
+          fi
+      - name: Stop services
+        if: always()
+        run: tools/emit.sh stop 4 1
+
+  deploy-staging:
+    needs: [integration, docs]
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to staging
+        run: tools/emit.sh staging 18 1
+
+  smoke:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Smoke test
+        run: tools/emit.sh smoke 16 1
+
+  deploy-prod:
+    needs: smoke
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy to production
+        run: tools/emit.sh production 18 1
+
+  report:
+    needs: [integration, deploy-prod]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the summary
+        run: |
+          {
+            echo "## Run summary"
+            echo
+            echo "| job | result |"
+            echo "|---|---|"
+            echo "| integration | ${{ needs.integration.result }} |"
+            echo "| deploy-prod | ${{ needs.deploy-prod.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
